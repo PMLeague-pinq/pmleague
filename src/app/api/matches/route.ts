@@ -52,16 +52,18 @@ function serializeMatch(match: any) {
     title: match.title,
     date: match.date.toISOString(),
     status: match.status,
-    results: match.results.map((result: any) => ({
-      id: result.id,
-      playerId: result.playerId,
-      teamId: result.player.teamId,
-      playerName: result.player.name,
-      teamName: result.player.team?.name ?? "",
-      rawScore: result.rawScore ?? 0,
-      points: result.points ?? 0,
-      rank: result.rank ?? null,
-    })),
+    results: match.results
+      .filter((result: any) => result?.player)
+      .map((result: any) => ({
+        id: result.id,
+        playerId: result.playerId,
+        teamId: result.player.teamId,
+        playerName: result.player.name,
+        teamName: result.player.team?.name ?? "",
+        rawScore: result.rawScore ?? 0,
+        points: result.points ?? 0,
+        rank: result.rank ?? null,
+      })),
   };
 }
 
@@ -228,11 +230,13 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ error: "編集対象の試合が見つかりません" }, { status: 404 });
     }
 
-    const oldResults = existingMatch.results.map((result) => ({
-      playerId: result.playerId,
-      teamId: result.player.teamId,
-      points: Number(result.points ?? 0),
-    }));
+    const oldResults = existingMatch.results
+      .filter((result) => result?.player)
+      .map((result) => ({
+        playerId: result.playerId,
+        teamId: result.player.teamId,
+        points: Number(result.points ?? 0),
+      }));
 
     const normalizedResults = results.map(normalizeResult);
     if (normalizedResults.length !== 4) {
@@ -253,9 +257,13 @@ export async function PATCH(req: Request) {
           where: { id: playerId },
           select: { isPostSeason: true },
         });
+        if (!playerRecord) {
+          continue;
+        }
+
         await tx.player.update({
           where: { id: playerId },
-          data: playerRecord?.isPostSeason
+          data: playerRecord.isPostSeason
             ? {
                 totalScore: { increment: Number(amount) },
                 postSeasonTotalScore: { increment: Number(amount) },
@@ -273,9 +281,13 @@ export async function PATCH(req: Request) {
           where: { id: teamId },
           select: { isPostSeason: true },
         });
+        if (!teamRecord) {
+          continue;
+        }
+
         await tx.team.update({
           where: { id: teamId },
-          data: teamRecord?.isPostSeason
+          data: teamRecord.isPostSeason
             ? {
                 totalScore: { increment: Number(amount) },
                 postSeasonTotalScore: { increment: Number(amount) },
@@ -342,7 +354,8 @@ export async function DELETE(req: Request) {
       return NextResponse.json({ error: "削除対象の試合が見つかりません" }, { status: 404 });
     }
 
-    const oldResults = match.results.map((result) => ({
+    const validResults = match.results.filter((result) => result?.player);
+    const oldResults = validResults.map((result) => ({
       playerId: result.playerId,
       teamId: result.player.teamId,
       points: Number(result.points ?? 0),
@@ -356,9 +369,13 @@ export async function DELETE(req: Request) {
           where: { id: playerId },
           select: { isPostSeason: true },
         });
+        if (!playerRecord) {
+          continue;
+        }
+
         await tx.player.update({
           where: { id: playerId },
-          data: playerRecord?.isPostSeason
+          data: playerRecord.isPostSeason
             ? {
                 totalScore: { increment: Number(amount) },
                 postSeasonTotalScore: { increment: Number(amount) },
@@ -376,9 +393,13 @@ export async function DELETE(req: Request) {
           where: { id: teamId },
           select: { isPostSeason: true },
         });
+        if (!teamRecord) {
+          continue;
+        }
+
         await tx.team.update({
           where: { id: teamId },
-          data: teamRecord?.isPostSeason
+          data: teamRecord.isPostSeason
             ? {
                 totalScore: { increment: Number(amount) },
                 postSeasonTotalScore: { increment: Number(amount) },

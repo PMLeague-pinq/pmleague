@@ -2,8 +2,22 @@ export function computeScoreDelta(oldResults, newResults) {
   const playerDiffs = {};
   const teamDiffs = {};
 
+  const normalizeKey = (value) => {
+    if (value == null) {
+      return "";
+    }
+
+    return String(value).trim();
+  };
+
+  const normalizePoints = (value) => {
+    const numericValue = Number(value ?? 0);
+    return Number.isFinite(numericValue) ? numericValue : null;
+  };
+
   const addDelta = (map, key, value) => {
-    if (!key) {
+    const normalizedKey = normalizeKey(key);
+    if (!normalizedKey) {
       return;
     }
 
@@ -12,17 +26,37 @@ export function computeScoreDelta(oldResults, newResults) {
       return;
     }
 
-    map[key] = (map[key] ?? 0) + numericValue;
+    map[normalizedKey] = (map[normalizedKey] ?? 0) + numericValue;
   };
 
-  for (const result of oldResults) {
-    addDelta(playerDiffs, result.playerId, -(Number(result.points ?? 0)));
-    addDelta(teamDiffs, result.teamId, -(Number(result.points ?? 0)));
+  const applyResult = (result, sign) => {
+    if (!result || typeof result !== "object") {
+      return;
+    }
+
+    const playerId = normalizeKey(result.playerId);
+    const teamId = normalizeKey(result.teamId);
+    const points = normalizePoints(result.points);
+
+    if (!playerId && !teamId) {
+      return;
+    }
+
+    if (playerId) {
+      addDelta(playerDiffs, playerId, sign * (points ?? 0));
+    }
+
+    if (teamId) {
+      addDelta(teamDiffs, teamId, sign * (points ?? 0));
+    }
+  };
+
+  for (const result of oldResults ?? []) {
+    applyResult(result, -1);
   }
 
-  for (const result of newResults) {
-    addDelta(playerDiffs, result.playerId, Number(result.points ?? 0));
-    addDelta(teamDiffs, result.teamId, Number(result.points ?? 0));
+  for (const result of newResults ?? []) {
+    applyResult(result, 1);
   }
 
   return {

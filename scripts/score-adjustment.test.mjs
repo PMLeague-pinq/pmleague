@@ -28,4 +28,30 @@ assert.deepEqual(delta.teams, {
   t2: -10,
 });
 
+const malformedOldResults = [
+  { playerId: 'p1', teamId: 't1', points: 10 },
+  null,
+  { playerId: 'p2', teamId: 't2', points: 5 },
+];
+
+const malformedNewResults = [
+  { playerId: 'p1', teamId: 't1', points: 14 },
+  null,
+  { playerId: 'p3', teamId: 't3', points: 7 },
+];
+
+const malformedDelta = computeScoreDelta(malformedOldResults, malformedNewResults);
+
+assert.deepEqual(malformedDelta.players, {
+  p1: 4,
+  p2: -5,
+  p3: 7,
+});
+
+assert.deepEqual(malformedDelta.teams, {
+  t1: 4,
+  t2: -5,
+  t3: 7,
+});
+
 console.log('score-adjustment test passed');
