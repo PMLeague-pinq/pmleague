@@ -301,7 +301,7 @@ async function requireAdmin(): Promise<void> {
 // 未復元のバックアップ一覧を取得
 export async function GET() {
   try {
-    await requireAdmin();
+  
 
     const backups = await prisma.deletedMatchBackup.findMany({
       where: { restoredAt: null },
