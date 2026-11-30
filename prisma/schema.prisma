@@ -49,6 +49,8 @@ model Player {
   isPostSeason         Boolean       @default(false)
   slotOrder            Int           @default(0)
   matchResults         MatchResult[]
+
+  @@index([teamId, slotOrder])
 }
 
 // 試合
