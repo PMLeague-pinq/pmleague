@@ -5,6 +5,7 @@ generator client {
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
+  directUrl=env("DIRECT_URL")
 }
 
 // ユーザー（管理者・監督）
@@ -93,4 +94,13 @@ model SeasonArchive {
   title     String   // 「第1期 PMリーグ」などのシーズン名
   data      String   // その時点でのチームと個人の全ランキングを文字（JSON）として保存
   createdAt DateTime @default(now())
+}
+model DeletedMatchBackup {
+  id              String    @id @default(cuid())
+  originalMatchId String
+  title           String?
+  matchDate       DateTime
+  snapshot        String    // 試合結果・巻き戻したスコア差分のJSON
+  deletedAt       DateTime  @default(now())
+  restoredAt      DateTime? // 復元済みの日時（二重復元防止）
 }
