@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
-import { MatchStatus, Prisma, PrismaClient, Wind } from "@prisma/client";
-import { auth } from "@/auth";
+import { MatchStatus, Prisma, PrismaClient } from "@prisma/client";
+import { computeScoreDelta } from "@/lib/score-adjustment";
 
 export const dynamic = "force-dynamic";
 
@@ -18,7 +18,6 @@ const TX_OPTIONS = {
 const INT32_MIN = -2147483648;
 const INT32_MAX = 2147483647;
 const VALID_MATCH_STATUSES = new Set<string>(Object.values(MatchStatus));
-const VALID_WINDS = new Set<string>(Object.values(Wind));
 
 class ApiError extends Error {
   status: number;
@@ -30,248 +29,169 @@ class ApiError extends Error {
   }
 }
 
-type SessionUserWithRole = {
-  role?: "ADMIN" | "MANAGER";
-};
-
-type SnapshotResult = {
-  playerId: string;
-  playerName: string;
+type NormalizedResult = {
   teamId: string;
-  teamName: string;
-  wind: Wind | null;
-  rawScore: number | null;
-  points: number | null;
-  rank: number | null;
+  playerId: string;
+  rawScore: number;
+  points: number;
 };
 
-type PlayerAdjustment = {
-  playerId: string;
-  amount: number;
+type LockedTeam = {
+  id: string;
   isPostSeason: boolean;
 };
 
-type TeamAdjustment = {
-  teamId: string;
-  amount: number;
-  isPostSeason: boolean;
-};
-
-type BackupSnapshot = {
-  match: {
-    id: string;
-    title: string | null;
-    date: Date;
-    status: MatchStatus;
-  };
-  results: SnapshotResult[];
-  appliedAdjustments: {
-    players: PlayerAdjustment[];
-    teams: TeamAdjustment[];
-  };
-};
-
-type LockedPlayerRow = {
+type LockedPlayer = {
   id: string;
   teamId: string;
+  isPostSeason: boolean;
 };
+
+type MatchWithResults = Prisma.MatchGetPayload<{
+  include: {
+    results: {
+      include: {
+        player: {
+          include: { team: true };
+        };
+      };
+    };
+  };
+}>;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function isNonEmptyString(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0;
+function isValidMatchStatus(value: string): value is MatchStatus {
+  return VALID_MATCH_STATUSES.has(value);
 }
 
-function isValidInt32(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value >= INT32_MIN && value <= INT32_MAX;
-}
+async function parseJsonObject(req: Request): Promise<Record<string, unknown>> {
+  let payload: unknown;
 
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === "number" && Number.isFinite(value);
-}
-
-function isValidMatchStatus(value: unknown): value is MatchStatus {
-  return typeof value === "string" && VALID_MATCH_STATUSES.has(value);
-}
-
-function isValidWind(value: unknown): value is Wind {
-  return typeof value === "string" && VALID_WINDS.has(value);
-}
-
-function parseAndValidateSnapshot(raw: string): BackupSnapshot {
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    payload = await req.json();
   } catch {
-    throw new ApiError("バックアップデータが破損しています（JSON形式不正）", 400);
+    throw new ApiError("リクエストの形式が不正です", 400);
   }
 
-  if (!isPlainObject(parsed)) {
-    throw new ApiError("バックアップデータの形式が不正です", 400);
+  if (!isPlainObject(payload)) {
+    throw new ApiError("リクエストの形式が不正です", 400);
   }
 
-  // match の検証
-  const rawMatch = parsed.match;
-  if (!isPlainObject(rawMatch)) {
-    throw new ApiError("バックアップに試合情報が含まれていません", 400);
+  return payload;
+}
+
+function isInvalidNumericInput(value: unknown): boolean {
+  return (
+    value === null ||
+    value === undefined ||
+    value === "" ||
+    typeof value === "boolean" ||
+    typeof value === "object"
+  );
+}
+
+function normalizeResult(res: unknown): NormalizedResult {
+  if (!isPlainObject(res)) {
+    throw new ApiError("成績データが不正です", 400);
   }
 
-  if (!isNonEmptyString(rawMatch.id)) {
-    throw new ApiError("バックアップの試合IDが不正です", 400);
+  const teamId = typeof res.teamId === "string" ? res.teamId.trim() : "";
+  const playerId = typeof res.playerId === "string" ? res.playerId.trim() : "";
+
+  if (!teamId || !playerId) {
+    throw new ApiError("チームまたは選手が選択されていません", 400);
   }
 
-  if (rawMatch.title !== null && rawMatch.title !== undefined && typeof rawMatch.title !== "string") {
-    throw new ApiError("バックアップの試合タイトルが不正です", 400);
+  if (isInvalidNumericInput(res.rawScore) || isInvalidNumericInput(res.points)) {
+    throw new ApiError("素点またはポイントが数値ではありません", 400);
   }
 
-  if (typeof rawMatch.date !== "string" || rawMatch.date.trim().length === 0) {
-    throw new ApiError("バックアップの試合日時が欠けています", 400);
+  const rawScore = Number(res.rawScore);
+  const points = Number(res.points);
+
+  if (!Number.isFinite(rawScore) || !Number.isFinite(points)) {
+    throw new ApiError("素点またはポイントが数値ではありません", 400);
   }
 
-  const parsedDate = new Date(rawMatch.date);
-  if (Number.isNaN(parsedDate.getTime())) {
-    throw new ApiError("バックアップの試合日時が不正です", 400);
+  if (!Number.isInteger(rawScore)) {
+    throw new ApiError("素点は整数で入力してください", 400);
   }
 
-  if (!isValidMatchStatus(rawMatch.status)) {
-    throw new ApiError("バックアップの試合ステータスが不正です", 400);
-  }
-
-  // results の検証
-  if (!Array.isArray(parsed.results) || parsed.results.length === 0) {
-    throw new ApiError("バックアップに成績データが含まれていません", 400);
-  }
-
-  const validatedResults: SnapshotResult[] = [];
-  const seenPlayerIds = new Set<string>();
-
-  for (const item of parsed.results) {
-    if (!isPlainObject(item)) {
-      throw new ApiError("バックアップの成績データ形式が不正です", 400);
-    }
-
-    if (!isNonEmptyString(item.playerId) || !isNonEmptyString(item.teamId)) {
-      throw new ApiError("バックアップの選手IDまたはチームIDが欠けています", 400);
-    }
-
-    const playerId = item.playerId.trim();
-    const teamId = item.teamId.trim();
-
-    if (seenPlayerIds.has(playerId)) {
-      throw new ApiError("バックアップの成績データに同じ選手が重複しています", 400);
-    }
-    seenPlayerIds.add(playerId);
-
-    if (typeof item.playerName !== "string" || typeof item.teamName !== "string") {
-      throw new ApiError("バックアップの選手名またはチーム名が不正です", 400);
-    }
-
-    const wind = item.wind === null ? null : item.wind;
-    if (wind !== null && !isValidWind(wind)) {
-      throw new ApiError("バックアップの風（席順）が不正です", 400);
-    }
-
-    // rawScore / points は SCHEDULED 試合等で null になり得るため null をそのまま許容
-    if (item.rawScore !== null && !isValidInt32(item.rawScore)) {
-      throw new ApiError("バックアップの素点が不正です", 400);
-    }
-
-    if (item.points !== null && !isFiniteNumber(item.points)) {
-      throw new ApiError("バックアップのポイントが不正です", 400);
-    }
-
-    if (item.rank !== null && !isValidInt32(item.rank)) {
-      throw new ApiError("バックアップの順位が不正です", 400);
-    }
-
-    validatedResults.push({
-      playerId,
-      playerName: item.playerName,
-      teamId,
-      teamName: item.teamName,
-      wind,
-      rawScore: item.rawScore,
-      points: item.points,
-      rank: item.rank,
-    });
-  }
-
-  // appliedAdjustments の検証（重複IDチェックを含む）
-  const rawAdjustments = parsed.appliedAdjustments;
-  if (!isPlainObject(rawAdjustments)) {
-    throw new ApiError("バックアップにスコア調整履歴が含まれていません", 400);
-  }
-
-  if (!Array.isArray(rawAdjustments.players) || !Array.isArray(rawAdjustments.teams)) {
-    throw new ApiError("バックアップのスコア調整履歴の形式が不正です", 400);
-  }
-
-  const playerAdjustments: PlayerAdjustment[] = [];
-  const seenAdjustmentPlayerIds = new Set<string>();
-
-  for (const item of rawAdjustments.players) {
-    if (
-      !isPlainObject(item) ||
-      !isNonEmptyString(item.playerId) ||
-      !isFiniteNumber(item.amount) ||
-      typeof item.isPostSeason !== "boolean"
-    ) {
-      throw new ApiError("バックアップの選手スコア調整履歴が不正です", 400);
-    }
-
-    const playerId = item.playerId.trim();
-    if (seenAdjustmentPlayerIds.has(playerId)) {
-      throw new ApiError("バックアップの選手スコア調整履歴に同じ選手が重複しています", 400);
-    }
-    seenAdjustmentPlayerIds.add(playerId);
-
-    playerAdjustments.push({
-      playerId,
-      amount: item.amount,
-      isPostSeason: item.isPostSeason,
-    });
-  }
-
-  const teamAdjustments: TeamAdjustment[] = [];
-  const seenAdjustmentTeamIds = new Set<string>();
-
-  for (const item of rawAdjustments.teams) {
-    if (
-      !isPlainObject(item) ||
-      !isNonEmptyString(item.teamId) ||
-      !isFiniteNumber(item.amount) ||
-      typeof item.isPostSeason !== "boolean"
-    ) {
-      throw new ApiError("バックアップのチームスコア調整履歴が不正です", 400);
-    }
-
-    const teamId = item.teamId.trim();
-    if (seenAdjustmentTeamIds.has(teamId)) {
-      throw new ApiError("バックアップのチームスコア調整履歴に同じチームが重複しています", 400);
-    }
-    seenAdjustmentTeamIds.add(teamId);
-
-    teamAdjustments.push({
-      teamId,
-      amount: item.amount,
-      isPostSeason: item.isPostSeason,
-    });
+  if (rawScore < INT32_MIN || rawScore > INT32_MAX) {
+    throw new ApiError("素点が有効な整数の範囲外です", 400);
   }
 
   return {
-    match: {
-      id: rawMatch.id.trim(),
-      title: rawMatch.title ?? null,
-      date: parsedDate,
-      status: rawMatch.status,
-    },
-    results: validatedResults,
-    appliedAdjustments: {
-      players: playerAdjustments,
-      teams: teamAdjustments,
-    },
+    teamId,
+    playerId,
+    rawScore,
+    points,
+  };
+}
+
+function validateAndNormalizeResults(results: unknown): NormalizedResult[] {
+  if (!Array.isArray(results) || results.length === 0) {
+    throw new ApiError("成績データがありません", 400);
+  }
+
+  const normalizedResults = results.map(normalizeResult);
+
+  if (normalizedResults.length !== 4) {
+    throw new ApiError("4人分の成績を入力してください", 400);
+  }
+
+  const uniquePlayerIds = new Set(normalizedResults.map((res) => res.playerId));
+  if (uniquePlayerIds.size !== normalizedResults.length) {
+    throw new ApiError("同じ選手を複数回選択することはできません", 400);
+  }
+
+  return normalizedResults;
+}
+
+function normalizeDeltaAmount(value: unknown): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  const rounded = Math.round(num * 1000) / 1000;
+  return rounded === 0 ? 0 : rounded;
+}
+
+function sortRankedResults<T extends { points: number; rawScore: number; playerId: string }>(results: T[]) {
+  return [...results]
+    .map((res, index) => ({ ...res, originalIndex: index }))
+    .sort((a, b) => {
+      if (b.points !== a.points) {
+        return b.points - a.points;
+      }
+
+      if (b.rawScore !== a.rawScore) {
+        return b.rawScore - a.rawScore;
+      }
+
+      return a.originalIndex - b.originalIndex;
+    });
+}
+
+function serializeMatch(match: MatchWithResults) {
+  return {
+    id: match.id,
+    title: match.title,
+    date: match.date.toISOString(),
+    status: match.status,
+    results: match.results
+      .filter((result) => Boolean(result.player))
+      .map((result) => ({
+        id: result.id,
+        playerId: result.playerId,
+        teamId: result.player.teamId,
+        playerName: result.player.name,
+        teamName: result.player.team?.name ?? "",
+        rawScore: result.rawScore ?? 0,
+        points: result.points ?? 0,
+        rank: result.rank ?? null,
+      })),
   };
 }
 
@@ -287,215 +207,488 @@ function buildScoreUpdateData(isPostSeason: boolean, amount: number) {
       };
 }
 
-async function requireAdmin(): Promise<void> {
-  const session = await auth();
-  if (!session?.user) {
-    throw new ApiError("ログインが必要です", 401);
+async function lockTeamsForUpdate(tx: Prisma.TransactionClient, teamIds: string[]): Promise<LockedTeam[]> {
+  const sortedIds = [...new Set(teamIds)].sort();
+  if (sortedIds.length === 0) {
+    return [];
   }
-  const user = session.user as SessionUserWithRole;
-  if (user.role !== "ADMIN") {
-    throw new ApiError("管理者のみ操作できます", 403);
-  }
+
+  return tx.$queryRaw<LockedTeam[]>`
+    SELECT "id", "isPostSeason"
+    FROM "Team"
+    WHERE "id" IN (${Prisma.join(sortedIds)})
+    ORDER BY "id" ASC
+    FOR UPDATE
+  `;
 }
 
-// 未復元のバックアップ一覧を取得
-export async function GET() {
+async function lockPlayersForUpdate(tx: Prisma.TransactionClient, playerIds: string[]): Promise<LockedPlayer[]> {
+  const sortedIds = [...new Set(playerIds)].sort();
+  if (sortedIds.length === 0) {
+    return [];
+  }
+
+  return tx.$queryRaw<LockedPlayer[]>`
+    SELECT "id", "teamId", "isPostSeason"
+    FROM "Player"
+    WHERE "id" IN (${Prisma.join(sortedIds)})
+    ORDER BY "id" ASC
+    FOR UPDATE
+  `;
+}
+
+export async function GET(req: Request) {
   try {
-  
+    const { searchParams } = new URL(req.url);
+    const statusParam = searchParams.get("status");
 
-    const backups = await prisma.deletedMatchBackup.findMany({
-      where: { restoredAt: null },
-      orderBy: { deletedAt: "desc" },
-      take: 50,
-    });
-
-    const formatted = backups.map((b) => {
-      let results: SnapshotResult[] = [];
-      try {
-        results = parseAndValidateSnapshot(b.snapshot).results;
-      } catch {
-        results = [];
+    let statusFilter: MatchStatus | undefined;
+    if (statusParam !== null) {
+      if (!isValidMatchStatus(statusParam)) {
+        return NextResponse.json({ error: "不正なstatusが指定されました" }, { status: 400 });
       }
+      statusFilter = statusParam;
+    }
 
-      return {
-        id: b.id,
-        originalMatchId: b.originalMatchId,
-        title: b.title,
-        matchDate: b.matchDate.toISOString(),
-        deletedAt: b.deletedAt.toISOString(),
-        results,
-      };
+    const matches = await prisma.match.findMany({
+      where: statusFilter ? { status: statusFilter } : undefined,
+      orderBy: [{ date: "desc" }, { id: "desc" }],
+      include: {
+        results: {
+          orderBy: { rank: "asc" },
+          include: {
+            player: {
+              include: { team: true },
+            },
+          },
+        },
+      },
     });
 
-    return NextResponse.json(formatted);
+    return NextResponse.json(matches.map(serializeMatch));
   } catch (error) {
-    console.error("failed to fetch match backups:", error);
-    if (error instanceof ApiError) {
-      return NextResponse.json({ error: error.message }, { status: error.status });
-    }
-    return NextResponse.json({ error: "バックアップ一覧の取得に失敗しました" }, { status: 500 });
+    console.error("failed to fetch matches", error);
+    return NextResponse.json({ error: "試合一覧の取得に失敗しました" }, { status: 500 });
   }
 }
 
-// バックアップから試合結果とスコアを復元
 export async function POST(req: Request) {
   try {
-    await requireAdmin();
+    const payload = await parseJsonObject(req);
+    const { title, results } = payload;
 
-    const rawBody: unknown = await req.json().catch(() => null);
-    if (!isPlainObject(rawBody)) {
-      return NextResponse.json({ error: "リクエストの形式が不正です" }, { status: 400 });
-    }
+    const normalizedResults = validateAndNormalizeResults(results);
+    const rankedResults = sortRankedResults(normalizedResults);
 
-    const backupId = typeof rawBody.backupId === "string" ? rawBody.backupId.trim() : "";
-    if (!backupId) {
-      return NextResponse.json({ error: "復元対象のバックアップIDがありません" }, { status: 400 });
-    }
+    const playerIds = [...new Set(rankedResults.map((res) => res.playerId))];
+    const teamIds = [...new Set(rankedResults.map((res) => res.teamId))];
 
-    const restoredMatch = await prisma.$transaction(async (tx) => {
-      // バックアップ行をロックして二重復元を防止
-      const lockedBackups = await tx.$queryRaw<
-        Array<{ id: string; snapshot: string; restoredAt: Date | null }>
-      >`
-        SELECT "id", "snapshot", "restoredAt"
-        FROM "DeletedMatchBackup"
-        WHERE "id" = ${backupId}
-        FOR UPDATE
-      `;
+    const delta = computeScoreDelta(
+      [],
+      rankedResults.map((res) => ({
+        playerId: res.playerId,
+        teamId: res.teamId,
+        points: res.points,
+      })),
+    );
 
-      if (lockedBackups.length === 0) {
-        throw new ApiError("指定されたバックアップが見つかりません", 404);
-      }
+    const newMatch = await prisma.$transaction(async (tx) => {
+      // ポストシーズン切替と直列化するため、Team → Player の順で行ロックしてから isPostSeason を取得
+      const teams = await lockTeamsForUpdate(tx, teamIds);
+      const players = await lockPlayersForUpdate(tx, playerIds);
 
-      const target = lockedBackups[0];
-      if (target.restoredAt !== null) {
-        throw new ApiError("このバックアップはすでに復元済みです", 409);
-      }
+      const teamMap = new Map(teams.map((t) => [t.id, t]));
+      const playerMap = new Map(players.map((p) => [p.id, p]));
 
-      const snapshot = parseAndValidateSnapshot(target.snapshot);
-
-      const teamIds = [
-        ...new Set([
-          ...snapshot.results.map((r) => r.teamId),
-          ...snapshot.appliedAdjustments.teams.map((t) => t.teamId),
-        ]),
-      ].sort();
-
-      const playerIds = [
-        ...new Set([
-          ...snapshot.results.map((r) => r.playerId),
-          ...snapshot.appliedAdjustments.players.map((p) => p.playerId),
-        ]),
-      ].sort();
-
-      // 他APIと同じ順序（Team ID昇順 → Player ID昇順）で行ロック
-      const lockedTeams =
-        teamIds.length > 0
-          ? await tx.$queryRaw<Array<{ id: string }>>`
-              SELECT "id" FROM "Team" WHERE "id" IN (${Prisma.join(teamIds)}) ORDER BY "id" ASC FOR UPDATE
-            `
-          : [];
-
-      const lockedPlayers =
-        playerIds.length > 0
-          ? await tx.$queryRaw<LockedPlayerRow[]>`
-              SELECT "id", "teamId" FROM "Player" WHERE "id" IN (${Prisma.join(playerIds)}) ORDER BY "id" ASC FOR UPDATE
-            `
-          : [];
-
-      const existingTeamIds = new Set(lockedTeams.map((t) => t.id));
-      const playerMap = new Map(lockedPlayers.map((p) => [p.id, p]));
-
-      // 選手の存在確認と現在の所属チーム整合性を検証
-      for (const r of snapshot.results) {
-        const currentPlayer = playerMap.get(r.playerId);
-        if (!currentPlayer) {
-          throw new ApiError(`復元対象の選手（${r.playerName}）が存在しないため復元できません`, 400);
+      for (const res of rankedResults) {
+        const player = playerMap.get(res.playerId);
+        if (!player) {
+          throw new ApiError(`選手が見つかりません: ${res.playerId}`, 400);
         }
-        if (!existingTeamIds.has(r.teamId) || currentPlayer.teamId !== r.teamId) {
-          throw new ApiError(
-            `復元対象の選手（${r.playerName}）の所属チームがバックアップ時点と一致しないため復元できません`,
-            400,
-          );
+        if (player.teamId !== res.teamId || !teamMap.has(res.teamId)) {
+          throw new ApiError("選手とチームの組み合わせが不正です", 400);
         }
       }
 
-      for (const adj of snapshot.appliedAdjustments.players) {
-        if (!playerMap.has(adj.playerId)) {
-          throw new ApiError(`スコア復元対象の選手（${adj.playerId}）が存在しないため復元できません`, 400);
-        }
-      }
-
-      for (const adj of snapshot.appliedAdjustments.teams) {
-        if (!existingTeamIds.has(adj.teamId)) {
-          throw new ApiError(`スコア復元対象のチーム（${adj.teamId}）が存在しないため復元できません`, 400);
-        }
-      }
-
-      // 元の日時・タイトル・成績（null の素点・ポイントもそのまま）を再作成
       const createdMatch = await tx.match.create({
         data: {
-          title: snapshot.match.title ?? "リーグ戦",
-          date: snapshot.match.date,
-          status: snapshot.match.status,
+          title: typeof title === "string" && title.trim() ? title.trim() : "リーグ戦",
+          status: "FINISHED",
           results: {
-            create: snapshot.results.map((r) => ({
-              playerId: r.playerId,
-              wind: r.wind,
-              rawScore: r.rawScore,
-              points: r.points,
-              rank: r.rank,
+            create: rankedResults.map((res, index) => ({
+              playerId: res.playerId,
+              rawScore: res.rawScore,
+              points: res.points,
+              rank: index + 1,
             })),
           },
         },
       });
 
-      // 削除時に差し引いたスコアと完全に逆の加減算（-amount）を適用
       const scoreUpdates: Promise<unknown>[] = [];
 
-      for (const adj of snapshot.appliedAdjustments.players) {
-        const revertAmount = Math.round(-adj.amount * 1000) / 1000;
-        if (revertAmount === 0) continue;
+      for (const [playerId, rawAmount] of Object.entries(delta?.players ?? {})) {
+        const amount = normalizeDeltaAmount(rawAmount);
+        if (amount === 0) continue;
+        const playerRecord = playerMap.get(playerId);
+        if (!playerRecord) continue;
 
         scoreUpdates.push(
           tx.player.update({
-            where: { id: adj.playerId },
-            data: buildScoreUpdateData(adj.isPostSeason, revertAmount),
+            where: { id: playerId },
+            data: buildScoreUpdateData(playerRecord.isPostSeason, amount),
           }),
         );
       }
 
-      for (const adj of snapshot.appliedAdjustments.teams) {
-        const revertAmount = Math.round(-adj.amount * 1000) / 1000;
-        if (revertAmount === 0) continue;
+      for (const [teamId, rawAmount] of Object.entries(delta?.teams ?? {})) {
+        const amount = normalizeDeltaAmount(rawAmount);
+        if (amount === 0) continue;
+        const teamRecord = teamMap.get(teamId);
+        if (!teamRecord) continue;
 
         scoreUpdates.push(
           tx.team.update({
-            where: { id: adj.teamId },
-            data: buildScoreUpdateData(adj.isPostSeason, revertAmount),
+            where: { id: teamId },
+            data: buildScoreUpdateData(teamRecord.isPostSeason, amount),
           }),
         );
       }
 
       await Promise.all(scoreUpdates);
 
-      await tx.deletedMatchBackup.update({
-        where: { id: backupId },
-        data: { restoredAt: new Date() },
-      });
-
       return createdMatch;
     }, TX_OPTIONS);
 
-    return NextResponse.json({
-      message: "削除した試合結果を復元しました！",
-      matchId: restoredMatch.id,
-    });
+    return NextResponse.json({ message: "試合結果を登録しました！", match: newMatch }, { status: 201 });
   } catch (error) {
-    console.error("match restore failed:", error);
+    console.error("match registration failed:", error);
+
     if (error instanceof ApiError) {
       return NextResponse.json({ error: error.message }, { status: error.status });
     }
-    return NextResponse.json({ error: "試合結果の復元に失敗しました" }, { status: 500 });
+
+    return NextResponse.json({ error: "登録中にエラーが発生しました" }, { status: 500 });
+  }
+}
+
+export async function PATCH(req: Request) {
+  try {
+    const payload = await parseJsonObject(req);
+    const { matchId, title, results } = payload;
+
+    if (!matchId || typeof matchId !== "string" || !matchId.trim()) {
+      return NextResponse.json({ error: "対象の試合IDがありません" }, { status: 400 });
+    }
+
+    const trimmedMatchId = matchId.trim();
+    const normalizedResults = validateAndNormalizeResults(results);
+    const rankedResults = sortRankedResults(normalizedResults);
+
+    await prisma.$transaction(async (tx) => {
+      // 同一試合に対する並行編集・削除を直列化するための行ロック
+      const lockedRows = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "Match" WHERE "id" = ${trimmedMatchId} FOR UPDATE
+      `;
+
+      if (lockedRows.length === 0) {
+        throw new ApiError("編集対象の試合が見つかりません", 404);
+      }
+
+      const existingMatch = await tx.match.findUnique({
+        where: { id: trimmedMatchId },
+        include: {
+          results: {
+            include: {
+              player: { select: { teamId: true } },
+            },
+          },
+        },
+      });
+
+      if (!existingMatch) {
+        throw new ApiError("編集対象の試合が見つかりません", 404);
+      }
+
+      const oldResults = existingMatch.results
+        .filter((result) => Boolean(result.player))
+        .map((result) => ({
+          playerId: result.playerId,
+          teamId: result.player.teamId,
+          points: Number(result.points ?? 0),
+        }));
+
+      const delta = computeScoreDelta(
+        oldResults,
+        rankedResults.map((res) => ({
+          playerId: res.playerId,
+          teamId: res.teamId,
+          points: Number(res.points ?? 0),
+        })),
+      );
+
+      const playerDeltas = delta?.players ?? {};
+      const teamDeltas = delta?.teams ?? {};
+
+      const allTeamIds = [...new Set([...Object.keys(teamDeltas), ...rankedResults.map((r) => r.teamId)])];
+      const allPlayerIds = [...new Set([...Object.keys(playerDeltas), ...rankedResults.map((r) => r.playerId)])];
+
+      // ポストシーズン切替と直列化するため、Team → Player の順で行ロックしてから isPostSeason を取得
+      const teams = await lockTeamsForUpdate(tx, allTeamIds);
+      const players = await lockPlayersForUpdate(tx, allPlayerIds);
+
+      const teamMap = new Map(teams.map((t) => [t.id, t]));
+      const playerMap = new Map(players.map((p) => [p.id, p]));
+
+      for (const res of rankedResults) {
+        const player = playerMap.get(res.playerId);
+        if (!player) {
+          throw new ApiError(`選手が見つかりません: ${res.playerId}`, 400);
+        }
+        if (player.teamId !== res.teamId || !teamMap.has(res.teamId)) {
+          throw new ApiError("選手とチームの組み合わせが不正です", 400);
+        }
+      }
+
+      const scoreUpdates: Promise<unknown>[] = [];
+
+      for (const [playerId, rawAmount] of Object.entries(playerDeltas)) {
+        const amount = normalizeDeltaAmount(rawAmount);
+        if (amount === 0) continue;
+        const playerRecord = playerMap.get(playerId);
+        if (!playerRecord) continue;
+
+        scoreUpdates.push(
+          tx.player.update({
+            where: { id: playerId },
+            data: buildScoreUpdateData(playerRecord.isPostSeason, amount),
+          }),
+        );
+      }
+
+      for (const [teamId, rawAmount] of Object.entries(teamDeltas)) {
+        const amount = normalizeDeltaAmount(rawAmount);
+        if (amount === 0) continue;
+        const teamRecord = teamMap.get(teamId);
+        if (!teamRecord) continue;
+
+        scoreUpdates.push(
+          tx.team.update({
+            where: { id: teamId },
+            data: buildScoreUpdateData(teamRecord.isPostSeason, amount),
+          }),
+        );
+      }
+
+      await Promise.all(scoreUpdates);
+
+      await tx.matchResult.deleteMany({ where: { matchId: trimmedMatchId } });
+
+      await Promise.all([
+        tx.match.update({
+          where: { id: trimmedMatchId },
+          data: {
+            title: typeof title === "string" && title.trim() ? title.trim() : existingMatch.title ?? "リーグ戦",
+          },
+        }),
+        tx.matchResult.createMany({
+          data: rankedResults.map((res, index) => ({
+            matchId: trimmedMatchId,
+            playerId: res.playerId,
+            rawScore: res.rawScore,
+            points: res.points,
+            rank: index + 1,
+          })),
+        }),
+      ]);
+    }, TX_OPTIONS);
+
+    return NextResponse.json({ message: "試合結果を更新しました。", matchId: trimmedMatchId });
+  } catch (error) {
+    console.error("match update failed:", error);
+
+    if (error instanceof ApiError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+
+    return NextResponse.json({ error: "更新中にエラーが発生しました" }, { status: 500 });
+  }
+}
+
+export async function DELETE(req: Request) {
+  try {
+    const { searchParams } = new URL(req.url);
+    const rawBody: unknown = await req.json().catch(() => null);
+    const body = isPlainObject(rawBody) ? rawBody : {};
+    const rawMatchId = body.matchId ?? searchParams.get("matchId");
+    const matchId = typeof rawMatchId === "string" ? rawMatchId.trim() : "";
+
+    if (!matchId) {
+      return NextResponse.json({ error: "削除対象の試合IDがありません" }, { status: 400 });
+    }
+
+    const backup = await prisma.$transaction(async (tx) => {
+      // 同一試合に対する並行編集・削除を直列化するための行ロック
+      const lockedRows = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT "id" FROM "Match" WHERE "id" = ${matchId} FOR UPDATE
+      `;
+
+      if (lockedRows.length === 0) {
+        throw new ApiError("削除対象の試合が見つかりません", 404);
+      }
+
+      const match = await tx.match.findUnique({
+        where: { id: matchId },
+        include: {
+          results: {
+            orderBy: { rank: "asc" },
+            include: {
+              player: {
+                select: {
+                  id: true,
+                  name: true,
+                  teamId: true,
+                  team: {
+                    select: {
+                      id: true,
+                      name: true,
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      if (!match) {
+        throw new ApiError("削除対象の試合が見つかりません", 404);
+      }
+
+      const validResults = match.results.filter((result) => Boolean(result.player));
+      const oldResults = validResults.map((result) => ({
+        playerId: result.playerId,
+        teamId: result.player.teamId,
+        points: Number(result.points ?? 0),
+      }));
+
+      const delta = computeScoreDelta(oldResults, []);
+      const playerDeltas = delta?.players ?? {};
+      const teamDeltas = delta?.teams ?? {};
+
+      // ポストシーズン切替と直列化するため、Team → Player の順で行ロックしてから isPostSeason を取得
+      const teams = await lockTeamsForUpdate(tx, Object.keys(teamDeltas));
+      const players = await lockPlayersForUpdate(tx, Object.keys(playerDeltas));
+
+      const teamMap = new Map(teams.map((t) => [t.id, t]));
+      const playerMap = new Map(players.map((p) => [p.id, p]));
+
+      const scoreUpdates: Promise<unknown>[] = [];
+      const appliedPlayerAdjustments: Array<{
+        playerId: string;
+        amount: number;
+        isPostSeason: boolean;
+      }> = [];
+      const appliedTeamAdjustments: Array<{
+        teamId: string;
+        amount: number;
+        isPostSeason: boolean;
+      }> = [];
+
+      for (const [playerId, rawAmount] of Object.entries(playerDeltas)) {
+        const amount = normalizeDeltaAmount(rawAmount);
+        if (amount === 0) continue;
+        const playerRecord = playerMap.get(playerId);
+        if (!playerRecord) continue;
+
+        appliedPlayerAdjustments.push({
+          playerId,
+          amount,
+          isPostSeason: playerRecord.isPostSeason,
+        });
+
+        scoreUpdates.push(
+          tx.player.update({
+            where: { id: playerId },
+            data: buildScoreUpdateData(playerRecord.isPostSeason, amount),
+          }),
+        );
+      }
+
+      for (const [teamId, rawAmount] of Object.entries(teamDeltas)) {
+        const amount = normalizeDeltaAmount(rawAmount);
+        if (amount === 0) continue;
+        const teamRecord = teamMap.get(teamId);
+        if (!teamRecord) continue;
+
+        appliedTeamAdjustments.push({
+          teamId,
+          amount,
+          isPostSeason: teamRecord.isPostSeason,
+        });
+
+        scoreUpdates.push(
+          tx.team.update({
+            where: { id: teamId },
+            data: buildScoreUpdateData(teamRecord.isPostSeason, amount),
+          }),
+        );
+      }
+
+      await Promise.all(scoreUpdates);
+
+      // 削除直前の完全スナップショットを同一トランザクション内で保存
+      const snapshotPayload = {
+        match: {
+          id: match.id,
+          title: match.title,
+          date: match.date.toISOString(),
+          status: match.status,
+        },
+        results: validResults.map((result) => ({
+          playerId: result.playerId,
+          playerName: result.player.name,
+          teamId: result.player.teamId,
+          teamName: result.player.team?.name ?? "",
+          wind: result.wind ?? null,
+          rawScore: result.rawScore ?? null,
+          points: result.points ?? null,
+          rank: result.rank ?? null,
+        })),
+
+        appliedAdjustments: {
+          players: appliedPlayerAdjustments,
+          teams: appliedTeamAdjustments,
+        },
+      };
+
+      const createdBackup = await tx.deletedMatchBackup.create({
+        data: {
+          originalMatchId: match.id,
+          title: match.title,
+          matchDate: match.date,
+          snapshot: JSON.stringify(snapshotPayload),
+        },
+        select: { id: true },
+      });
+
+      await tx.matchResult.deleteMany({ where: { matchId } });
+      await tx.match.delete({ where: { id: matchId } });
+
+      return createdBackup;
+    }, TX_OPTIONS);
+
+    return NextResponse.json({
+      message: "試合結果を削除しました。（バックアップを保存しました）",
+      backupId: backup.id,
+    });
+  } catch (error) {
+    console.error("match delete failed:", error);
+
+    if (error instanceof ApiError) {
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    }
+
+    return NextResponse.json({ error: "削除中にエラーが発生しました" }, { status: 500 });
   }
 }
